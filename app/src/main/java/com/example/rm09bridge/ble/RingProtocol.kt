@@ -24,10 +24,6 @@ object RingProtocol {
         return crc and 0xFFFF
     }
 
-    /**
-     * YCBT / SmartHealth-style framed command:
-     * [0xA5] [cmdHigh] [cmdLow] [lenHigh] [lenLow] [payload...] [crcLow] [crcHigh]
-     */
     fun buildYcbtPacket(cmd: Int, payload: ByteArray = byteArrayOf()): ByteArray {
         val len = payload.size
         val body = ByteArray(5 + len)
@@ -46,7 +42,6 @@ object RingProtocol {
         )
     }
 
-    // Common YCBT command IDs: 0x0302 battery query, 0x0610 health measurement control
     fun batteryPacket(): ByteArray = buildYcbtPacket(0x0302)
     fun heartRatePacket(): ByteArray = buildYcbtPacket(0x0610, byteArrayOf(0x01, 0x00))
     fun spo2Packet(): ByteArray = buildYcbtPacket(0x0610, byteArrayOf(0x01, 0x01))
@@ -55,7 +50,6 @@ object RingProtocol {
         if (data.isEmpty()) return null
         val hex = data.joinToString(" ") { "%02X".format(it) }
 
-        // If a YCBT response frame starts with A6 or A5 and has payload bytes, inspect command/payload
         if (data.size >= 7) {
             val header = data[0].toInt() and 0xFF
             if (header == 0xA6 || header == 0xA5) {
