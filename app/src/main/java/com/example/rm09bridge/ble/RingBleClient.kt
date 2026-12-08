@@ -6,6 +6,7 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.content.Context
 import android.os.Build
+import java.util.ArrayDeque
 import java.util.UUID
 
 class RingBleClient(
@@ -23,6 +24,7 @@ class RingBleClient(
 
     private var gatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
+    private val notifyQueue = ArrayDeque<BluetoothGattCharacteristic>()
 
     @SuppressLint("MissingPermission")
     fun startScan() {
@@ -58,6 +60,7 @@ class RingBleClient(
     private fun connect(device: BluetoothDevice) {
         onStatus("Connecting...")
         writeChar = null
+        notifyQueue.clear()
         gatt?.close()
         gatt = device.connectGatt(context, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
@@ -67,6 +70,7 @@ class RingBleClient(
                     g.discoverServices()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     writeChar = null
+                    notifyQueue.clear()
                     onStatus("Disconnected")
                     onLog("Disconnected from ring.")
                 }
@@ -83,10 +87,16 @@ class RingBleClient(
                     return
                 }
 
+                notifyQueue.clear()
                 for (svc in customServices) {
                     onLog("Service: ${svc.uuid}")
                     for (ch in svc.characteristics) {
                         onLog("  Char: ${ch.uuid} (props=${ch.properties})")
+                        val canNotify = (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
+                            (ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+                        if (canNotify) {
+                            notifyQueue.add(ch)
+                        }
                     }
                 }
 
@@ -99,34 +109,39 @@ class RingBleClient(
                         (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
                 }
 
-                val notifyChar = targetService.characteristics.firstOrNull { ch ->
-                    (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
-                        (ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
-                }
-
-                onLog("Selected service: ${targetService.uuid}")
                 onLog("Write char: ${writeChar?.uuid ?: "none"}")
-                onLog("Notify char: ${notifyChar?.uuid ?: "none"}")
+                onLog("Notify chars queued: ${notifyQueue.size}")
+                enableNextNotification(g)
+            }
 
-                if (notifyChar != null) {
-                    g.setCharacteristicNotification(notifyChar, true)
-                    notifyChar.getDescriptor(CCCD_UUID)?.let { desc ->
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            g.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                            @Suppress("DEPRECATION")
-                            g.writeDescriptor(desc)
-                        }
+            @SuppressLint("MissingPermission")
+            private fun enableNextNotification(g: BluetoothGatt) {
+                val nextChar = notifyQueue.pollFirst()
+                if (nextChar == null) {
+                    onLog("All notifications enabled.")
+                    requestBattery()
+                    return
+                }
+                g.setCharacteristicNotification(nextChar, true)
+                val desc = nextChar.getDescriptor(CCCD_UUID)
+                if (desc != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        g.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        @Suppress("DEPRECATION")
+                        g.writeDescriptor(desc)
                     }
-                    onLog("Notifications enabled.")
+                } else {
+                    onLog("No CCCD on ${nextChar.uuid.toString().take(8)}, moving on.")
+                    enableNextNotification(g)
                 }
             }
 
             override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                onLog("Descriptor write status: $status")
-                requestBattery()
+                onLog("Notify sub (${descriptor.characteristic.uuid.toString().take(8)}) status=$status")
+                enableNextNotification(g)
             }
 
             override fun onCharacteristicWrite(
@@ -143,7 +158,7 @@ class RingBleClient(
                 value: ByteArray
             ) {
                 val hex = value.joinToString(" ") { "%02X".format(it) }
-                onLog("RX RAW: $hex")
+                onLog("RX [${characteristic.uuid.toString().take(8)}]: $hex")
                 RingProtocol.parsePacket(value)?.let(onReading)
             }
 
@@ -152,7 +167,7 @@ class RingBleClient(
                 @Suppress("DEPRECATION")
                 characteristic.value?.let { bytes ->
                     val hex = bytes.joinToString(" ") { "%02X".format(it) }
-                    onLog("RX RAW: $hex")
+                    onLog("RX [${characteristic.uuid.toString().take(8)}]: $hex")
                     RingProtocol.parsePacket(bytes)?.let(onReading)
                 }
             }
